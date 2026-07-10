@@ -23,7 +23,6 @@ const CriticalEquipmentList = () => {
       const criticals = [];
 
       equipments.forEach(eq => {
-        // Using unified single source of truth calculation
         const healthData = calculateEquipmentHealth(eq);
         
         if (healthData.status === 'Crítico') {
@@ -31,8 +30,9 @@ const CriticalEquipmentList = () => {
             ...eq,
             type_name: eq.equipment_types?.name || 'Desconhecido',
             health: healthData.percentage,
+            healthData,
             lastUpdate: eq.updated_at || eq.installation_date,
-            lastTemperature: eq.api_config?.ponto_quente_externo || eq.api_config?.temperatura_ambiente
+            lastTemperature: healthData.rawData?.ponto_quente_externo || healthData.rawData?.temperatura_ambiente
           });
         }
       });
@@ -52,7 +52,7 @@ const CriticalEquipmentList = () => {
   }, []);
 
   const handleCardClick = (id) => {
-    navigate(`/dashboard/life-expectancy?equipment_id=${id}`);
+    navigate(`/equipment/${id}`);
   };
 
   return (
@@ -102,7 +102,7 @@ const CriticalEquipmentList = () => {
                   </div>
                 </div>
                 <div className="flex flex-col items-end shrink-0">
-                  <span className="text-2xl font-black text-red-600 dark:text-red-500 group-hover:scale-105 transition-transform">
+                  <span className="text-2xl font-black group-hover:scale-105 transition-transform" style={{ color: eq.healthData.color }}>
                     {eq.health.toFixed(1)}%
                   </span>
                   <ArrowRight className="w-4 h-4 text-muted-foreground mt-1 opacity-0 group-hover:opacity-100 transition-opacity" />

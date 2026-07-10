@@ -1,148 +1,204 @@
+
 import { supabase } from '@/lib/customSupabaseClient';
+import { calculateEquipmentHealth } from './healthCalculation';
+import { format } from 'date-fns';
+import { ptBR } from 'date-fns/locale';
 
-const cache = new Map();
-const CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
-
-const getCached = (key) => {
-  const cached = cache.get(key);
-  if (cached && Date.now() - cached.timestamp < CACHE_DURATION) {
-    return cached.data;
-  }
-  return null;
-};
-
-const setCache = (key, data) => {
-  cache.set(key, { data, timestamp: Date.now() });
-};
-
-/**
- * Fetches basic equipment list with optimized selective fields
- */
-export const getAllEquipmentsBasic = async (forceRefresh = false) => {
-  const cacheKey = 'all_equipments_basic';
-  if (!forceRefresh) {
-    const cached = getCached(cacheKey);
-    if (cached) return cached;
-  }
-
-  try {
-    const { data, error } = await supabase
-      .from('equipments')
-      .select(`
-        id, name, status, location_name, city, state, 
-        installation_date, equipment_lifespan, equipment_type_id, 
-        last_health_percentage,
-        equipment_types(id, name),
-        equipment_api_config(horas_operacao, tangente_perdas, corrente_primario, temperatura_ambiente)
-      `)
-      .order('name');
-      
-    if (error) throw error;
-    
-    // Map api_config directly for the unified health calc
-    const processedData = data.map(item => ({
-      ...item,
-      api_config: Array.isArray(item.equipment_api_config) ? item.equipment_api_config[0] : item.equipment_api_config
-    }));
-    
-    setCache(cacheKey, processedData);
-    return processedData;
-  } catch (err) {
-    console.error('Error fetching basic equipments:', err);
-    return [];
-  }
-};
-
-/**
- * Fetches a single equipment with ALL related data mapped
- */
 export const getEquipmentWithAllData = async (equipmentId) => {
   try {
-    const [eqRes, cfRes, apiConfRes] = await Promise.all([
-      supabase.from('equipments').select('*, equipment_types(name)').eq('id', equipmentId).single(),
-      supabase.from('custom_fields').select('*').eq('equipment_id', equipmentId),
-      // Use maybeSingle to prevent PGRST116 when no API config exists
-      supabase.from('equipment_api_config').select('*').eq('equipment_id', equipmentId).maybeSingle()
-    ]);
+    const { data: equipment, error: eqError } = await supabase
+      .from('equipments')
+      .select(`
+        *,
+        equipment_types(id, name),
+        custom_fields(id, field_name, observations),
+        equipment_api_config(*)
+      `)
+      .eq('id', equipmentId)
+      .single();
 
-    if (eqRes.error) throw eqRes.error;
+    if (eqError) throw eqError;
 
-    const equipment = eqRes.data;
-    const customFields = cfRes.data || [];
-    const apiConfig = apiConfRes.data || {};
-
-    const cfMap = {};
-    customFields.forEach(cf => {
-      cfMap[cf.field_name] = cf.observations || '';
-    });
+    const customFieldsMap = {};
+    if (equipment.custom_fields) {
+      equipment.custom_fields.forEach(cf => {
+        customFieldsMap[cf.field_name] = cf.observations;
+      });
+    }
 
     return {
       ...equipment,
-      type_name: equipment.equipment_types?.name || 'Desconhecido',
-      custom_fields: cfMap,
-      api_config: apiConfig
+      custom_fields: customFieldsMap,
+      api_config: Array.isArray(equipment.equipment_api_config) ? equipment.equipment_api_config[0] : equipment.equipment_api_config
     };
-  } catch (err) {
-    console.error('Error fetching comprehensive equipment data:', err);
-    throw err;
+  } catch (error) {
+    console.error("Error fetching equipment full data:", error);
+    throw error;
   }
 };
 
-/**
- * Fetches equipment history with safe foreign key joins
- */
-export const getEquipmentHistory = async (equipmentId) => {
+export const getAllEquipmentsBasic = async (includeTypes = false) => {
   try {
-    // Left join profiles to prevent errors if changed_by is null or profile doesn't exist
-    const { data, error } = await supabase
-      .from('equipment_history')
-      .select('*, profiles:changed_by(name)')
-      .eq('equipment_id', equipmentId)
-      .order('changed_at', { ascending: false });
+    let selectQuery = `
+      *,
+      equipment_api_config(*)
+    `;
+    if (includeTypes) {
+      selectQuery = `
+        *,
+        equipment_types(id, name),
+        equipment_api_config(*)
+      `;
+    }
 
-    if (error) throw error;
-    return data || [];
-  } catch (err) {
-    console.error('Error fetching equipment history:', err);
+    const { data, error } = await supabase
+      .from('equipments')
+      .select(selectQuery)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      console.error("Error fetching equipments:", error);
+      return [];
+    }
+
+    return data.map(eq => ({
+      ...eq,
+      api_config: Array.isArray(eq.equipment_api_config) ? eq.equipment_api_config[0] : eq.equipment_api_config
+    }));
+  } catch (error) {
+    console.error("Error fetching all equipments:", error);
     return [];
   }
 };
 
-/**
- * Helper to extract mapped display data
- */
-export const mapEquipmentToDisplay = (fullData) => {
-  if (!fullData) return null;
+export const getEquipmentHistory = async (equipmentId, limit = 100) => {
+  try {
+    const { data, error } = await supabase
+      .from('equipment_health_history')
+      .select('*')
+      .eq('equipment_id', equipmentId)
+      .order('timestamp', { ascending: false })
+      .limit(limit);
+
+    if (error) throw error;
+    return data || [];
+  } catch (error) {
+    console.error(`Error fetching equipment history for ${equipmentId}:`, error);
+    return [];
+  }
+};
+
+export const getLatestHealthRecord = async (equipmentId) => {
+  try {
+    const { data, error } = await supabase
+      .from('equipment_health_history')
+      .select('*')
+      .eq('equipment_id', equipmentId)
+      .order('timestamp', { ascending: false })
+      .limit(1)
+      .single();
+
+    if (error && error.code !== 'PGRST116') throw error;
+    return data || null;
+  } catch (error) {
+    console.error(`Error fetching latest health record for ${equipmentId}:`, error);
+    return null;
+  }
+};
+
+export const mapEquipmentToDisplay = (equipment) => {
+  if (!equipment) return null;
+
+  const equipmentType = equipment.equipment_types?.name || equipment.equipment_type || 'N/A';
+  const apiConfigArray = equipment.equipment_api_config || equipment.api_config;
+  const apiConfigRaw = Array.isArray(apiConfigArray) ? apiConfigArray[0] : (apiConfigArray || {});
+
+  // Pass normalized config to calculateEquipmentHealth
+  const tempEquipmentForHealth = {
+    ...equipment,
+    api_config: apiConfigRaw
+  };
+  
+  const healthData = calculateEquipmentHealth(tempEquipmentForHealth);
+
   return {
-    basic: {
-      name: fullData.name,
-      type: fullData.type_name,
-      manufacturer: fullData.custom_fields?.manufacturer || 'N/A',
-      model: fullData.custom_fields?.model || 'N/A',
-      serial_number: fullData.custom_fields?.serial_number || 'N/A',
-      status: fullData.status || 'Desconhecido',
-      location: fullData.location_name || 'N/A',
-      city: fullData.city || 'N/A',
-      state: fullData.state || 'N/A'
-    },
-    operational: {
-      installation_date: fullData.installation_date,
-      equipment_lifespan: fullData.equipment_lifespan,
-      phase: fullData.phase || 'N/A',
-      voltage_level: fullData.voltage_level || 'N/A',
-      temperature: fullData.temperature || 'N/A',
-      observations: fullData.observations || 'N/A'
+    id: equipment.id || 'N/A',
+    name: equipment.name || 'N/A',
+    type: equipmentType,
+    status: equipment.status || healthData.status || 'N/A',
+    location: equipment.location_name || 'N/A',
+    city: equipment.city || 'N/A',
+    state: equipment.state || 'N/A',
+    installationDate: equipment.installation_date 
+      ? format(new Date(equipment.installation_date), 'dd/MM/yyyy', { locale: ptBR })
+      : 'N/A',
+    equipmentLifespan: Number(equipment.equipment_lifespan) || 0,
+    health: {
+      percentage: Number(healthData.percentage) || 0,
+      color: healthData.color || '#ef4444',
+      status: healthData.status || 'N/A',
+      vidaRemanescenteAnos: Number(healthData.vidaRemanescenteAnos) || 0,
+      fatorAceleracao: Number(healthData.fatorAceleracao) || 1,
+      tempoModel: healthData.tempoModel || {},
+      faaModel: healthData.faaModel || {},
+      estrategiaUsada: healthData.estrategiaUsada || 'N/A'
     },
     apiConfig: {
-      tangente_perdas: fullData.api_config?.tangente_perdas || 'N/A',
-      corrente_primario: fullData.api_config?.corrente_primario || 'N/A',
-      temperatura_ambiente: fullData.api_config?.temperatura_ambiente || 'N/A',
-      horas_operacao: fullData.api_config?.horas_operacao || 'N/A',
-      temp_ref: fullData.api_config?.temp_ref || 'N/A',
-      vida_ref_anos: fullData.api_config?.vida_ref_anos || 'N/A',
-      p: fullData.api_config?.p || 'N/A',
-      ponto_quente_externo: fullData.api_config?.ponto_quente_externo || 'N/A'
+      horasOperacao: Number(apiConfigRaw.horas_operacao) || 0,
+      pontoQuenteExterno: Number(apiConfigRaw.ponto_quente_externo) || 0,
+      temperaturaAmbiente: Number(apiConfigRaw.temperatura_ambiente) || 0,
+      vidaUtilIsolamentoH: Number(apiConfigRaw.vida_util_isolamento_h) || 0,
+      estrategiaEnvelhecimento: apiConfigRaw.estrategia_envelhecimento || 'N/A',
+      tangentePerdas: Number(apiConfigRaw.tangente_perdas) || 0,
+      correntePrimario: Number(apiConfigRaw.corrente_primario) || 0,
+      tempRef: Number(apiConfigRaw.temp_ref) || 0,
+      vidaRefAnos: Number(apiConfigRaw.vida_ref_anos) || 0,
+      p: Number(apiConfigRaw.p) || 0
     },
-    customFieldsRaw: fullData.custom_fields || {}
+    raw: equipment
+  };
+};
+
+export const formatHealthHistory = (history) => {
+  if (!Array.isArray(history)) return [];
+  
+  return history.map(record => {
+    const timestamp = record.timestamp || record.created_at;
+    return {
+      ...record,
+      formattedDate: timestamp ? format(new Date(timestamp), 'dd/MM/yyyy HH:mm', { locale: ptBR }) : 'Data inválida',
+      displayHealth: Number(record.saude_percent_final || 0).toFixed(1) + '%',
+      displayLife: Number(record.vida_remanescente_anos_final || 0).toFixed(1) + ' anos',
+      displayAcceleration: Number(record.fator_aceleracao || 1).toFixed(2) + 'x',
+      statusColor: record.status_final === 'Bom' ? '#22c55e' : (record.status_final === 'Atenção' ? '#f97316' : '#ef4444')
+    };
+  });
+};
+
+export const compareHealthRecords = (current, previous) => {
+  if (!current) return null;
+  if (!previous) return { trend: 'stable', diff: 0, currentHealth: current.saude_percent_final };
+
+  const currentHealth = Number(current.saude_percent_final || 0);
+  const previousHealth = Number(previous.saude_percent_final || 0);
+  const diff = currentHealth - previousHealth;
+
+  const currentLife = Number(current.vida_remanescente_anos_final || 0);
+  const previousLife = Number(previous.vida_remanescente_anos_final || 0);
+  const lifeDiff = currentLife - previousLife;
+
+  let trend = 'stable';
+  if (diff > 0.5) trend = 'up';
+  else if (diff < -0.5) trend = 'down';
+
+  return {
+    trend,
+    diff: Number(diff.toFixed(2)),
+    diffText: `${diff > 0 ? '+' : ''}${diff.toFixed(1)}%`,
+    currentHealth,
+    previousHealth,
+    vidaRemanescenteDiff: Number(lifeDiff.toFixed(2)),
+    vidaRemanescenteDiffText: `${lifeDiff > 0 ? '+' : ''}${lifeDiff.toFixed(1)} anos`,
+    isDegradingFaster: lifeDiff < 0
   };
 };

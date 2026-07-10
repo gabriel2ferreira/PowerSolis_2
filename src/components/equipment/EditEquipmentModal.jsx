@@ -6,18 +6,21 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { supabase } from '@/lib/customSupabaseClient';
-import { Loader2, Info, Settings, Wrench, FileText, CheckCircle, Activity } from 'lucide-react';
+import { Loader2, Info, Settings, Wrench, Activity, FileText, CheckCircle, Calculator, Gauge } from 'lucide-react';
 import { useAuth } from '@/contexts/SupabaseAuthContext';
 import { getEquipmentWithAllData } from '@/utils/equipmentDataMapper';
+import { saveEquipmentHealthHistory } from '@/services/equipmentHealthSync';
+import { checkAndCreateAlert } from '@/services/equipmentAlertService';
+import { calculateEquipmentHealth } from '@/utils/healthCalculation';
 
 const CUSTOM_FIELDS_KEYS = [
-  'model', 'serial_number', 'sapid', 'voltage', 'current', 'power', 'frequency', 
+  'sapid', 'voltage', 'current', 'power', 'frequency', 
   'temperature_limits', 'cooling_type', 'current_limits', 'voltage_limits', 
-  'efficiency', 'power_factor', 'description', 'manufacturer'
+  'efficiency', 'power_factor', 'description'
 ];
 
 const EditEquipmentModal = ({ isOpen, onClose, equipment, onSuccess }) => {
@@ -31,6 +34,8 @@ const EditEquipmentModal = ({ isOpen, onClose, equipment, onSuccess }) => {
   const scrollContainerRef = useRef(null);
   const scrollPosRef = useRef(0);
 
+  const [previewData, setPreviewData] = useState(null);
+
   const [formData, setFormData] = useState({
     name: '', equipment_type_id: '', model: '', serial_number: '', sapid: '',
     voltage_level: '', phase: '', location_name: '', city: '', state: '',
@@ -40,7 +45,8 @@ const EditEquipmentModal = ({ isOpen, onClose, equipment, onSuccess }) => {
     cooling_type: '', current_limits: '', voltage_limits: '', efficiency: '',
     power_factor: '', observations: '', description: '', manufacturer: '',
     tangente_perdas: '', corrente_primario: '', temperatura_ambiente: '',
-    horas_operacao: '', temp_ref: '', vida_ref_anos: '', p: ''
+    horas_operacao: '', temp_ref: '', vida_ref_anos: '', p: '',
+    ponto_quente_externo: '', estrategia_envelhecimento: 'pior_caso', vida_util_isolamento_h: ''
   });
 
   useEffect(() => {
@@ -70,42 +76,39 @@ const EditEquipmentModal = ({ isOpen, onClose, equipment, onSuccess }) => {
           sapid: cfMap.sapid || '',
           voltage_level: fullData.voltage_level || '',
           phase: fullData.phase || '',
-          
           location_name: fullData.location_name || '',
           city: fullData.city || '',
           state: fullData.state || '',
           latitude: fullData.latitude || '',
           longitude: fullData.longitude || '',
           installation_date: fullData.installation_date ? fullData.installation_date.split('T')[0] : '',
-          
           temperature: fullData.temperature || '',
           voltage: cfMap.voltage || '',
           current: cfMap.current || '',
           power: cfMap.power || '',
           frequency: cfMap.frequency || '',
-          
           status: fullData.status || '',
           lifespan_years: fullData.lifespan_years || '',
           equipment_lifespan: fullData.equipment_lifespan || '',
-          
           temperature_limits: cfMap.temperature_limits || '',
           cooling_type: cfMap.cooling_type || '',
           current_limits: cfMap.current_limits || '',
           voltage_limits: cfMap.voltage_limits || '',
           efficiency: cfMap.efficiency || '',
           power_factor: cfMap.power_factor || '',
-          
           observations: fullData.observations || '',
           description: cfMap.description || '',
           manufacturer: cfMap.manufacturer || '',
-
           tangente_perdas: apiConf.tangente_perdas || '',
           corrente_primario: apiConf.corrente_primario || '',
           temperatura_ambiente: apiConf.temperatura_ambiente || '',
           horas_operacao: apiConf.horas_operacao || '',
           temp_ref: apiConf.temp_ref || '',
           vida_ref_anos: apiConf.vida_ref_anos || '',
-          p: apiConf.p || ''
+          p: apiConf.p || '',
+          ponto_quente_externo: apiConf.ponto_quente_externo || '',
+          estrategia_envelhecimento: apiConf.estrategia_envelhecimento || 'pior_caso',
+          vida_util_isolamento_h: apiConf.vida_util_isolamento_h || (25 * 365.25 * 24)
         });
       } catch (err) {
         toast({ title: 'Erro', description: 'Erro ao carregar dados do equipamento.', variant: 'destructive' });
@@ -116,33 +119,28 @@ const EditEquipmentModal = ({ isOpen, onClose, equipment, onSuccess }) => {
     loadData();
   }, [equipment, isOpen, toast]);
 
-  // CRITICAL FIX: Restore scroll position after state updates
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const tempEq = { api_config: formData };
+      const result = calculateEquipmentHealth(tempEq);
+      setPreviewData(result);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [
+    formData.horas_operacao, formData.ponto_quente_externo, formData.estrategia_envelhecimento,
+    formData.vida_util_isolamento_h, formData.tangente_perdas, formData.corrente_primario,
+    formData.temperatura_ambiente, formData.temp_ref, formData.vida_ref_anos
+  ]);
+
   useLayoutEffect(() => {
     if (scrollContainerRef.current && !initialLoading) {
       scrollContainerRef.current.scrollTop = scrollPosRef.current;
     }
-  }, [formData, initialLoading]);
+  }, [formData, initialLoading, previewData]);
 
   const handleChange = (field, value) => {
-    if (scrollContainerRef.current) {
-      scrollPosRef.current = scrollContainerRef.current.scrollTop;
-    }
+    if (scrollContainerRef.current) scrollPosRef.current = scrollContainerRef.current.scrollTop;
     setFormData(prev => ({ ...prev, [field]: value }));
-  };
-
-  const logChanges = async (changedFields) => {
-    if (changedFields.length === 0) return;
-    const historyEntries = changedFields.map(cf => ({
-      equipment_id: equipment.id,
-      changed_by: user?.id,
-      changed_at: new Date().toISOString(),
-      field_name: cf.field,
-      old_value: cf.old ? String(cf.old) : null,
-      new_value: cf.new ? String(cf.new) : null,
-      change_type: 'updated'
-    }));
-
-    await supabase.from('equipment_history').insert(historyEntries);
   };
 
   const handleSave = async () => {
@@ -172,35 +170,32 @@ const EditEquipmentModal = ({ isOpen, onClose, equipment, onSuccess }) => {
         updated_at: new Date().toISOString()
       };
 
-      const changedFields = [];
-      Object.keys(updatePayload).forEach(k => {
-        if (k !== 'updated_at' && String(updatePayload[k] || '') !== String(originalData?.[k] || '')) {
-          changedFields.push({ field: k, old: originalData?.[k], new: updatePayload[k] });
-        }
-      });
-
       const { error } = await supabase.from('equipments').update(updatePayload).eq('id', equipment.id);
       if (error) throw error;
 
-      // Upsert Custom Fields
-      for (const key of CUSTOM_FIELDS_KEYS) {
+      const allCustomKeys = [...CUSTOM_FIELDS_KEYS, 'model', 'serial_number', 'manufacturer'];
+      for (const key of allCustomKeys) {
         if (formData[key] !== undefined) {
           const oldVal = originalData?.custom_fields?.[key] || '';
           if (formData[key] !== oldVal) {
-            changedFields.push({ field: `custom_${key}`, old: oldVal, new: formData[key] });
-            const { data: existing } = await supabase.from('custom_fields')
+            const { data: existingField, error: fieldFetchErr } = await supabase.from('custom_fields')
               .select('id').eq('equipment_id', equipment.id).eq('field_name', key).single();
 
-            if (existing) {
-              await supabase.from('custom_fields').update({ observations: formData[key] }).eq('id', existing.id);
+            if (fieldFetchErr && fieldFetchErr.code !== 'PGRST116') throw fieldFetchErr;
+
+            if (existingField) {
+              const { error: upErr } = await supabase.from('custom_fields').update({ observations: formData[key] }).eq('id', existingField.id);
+              if (upErr) throw upErr;
             } else if (formData[key]) {
-              await supabase.from('custom_fields').insert({ equipment_id: equipment.id, field_name: key, field_type: 'text', observations: formData[key] });
+              const { error: inErr } = await supabase.from('custom_fields').insert({ 
+                equipment_id: equipment.id, field_name: key, field_type: 'text', observations: formData[key] 
+              });
+              if (inErr) throw inErr;
             }
           }
         }
       }
 
-      // Upsert API Config
       const apiPayload = {
         tangente_perdas: formData.tangente_perdas ? parseFloat(formData.tangente_perdas) : null,
         corrente_primario: formData.corrente_primario ? parseFloat(formData.corrente_primario) : null,
@@ -209,237 +204,183 @@ const EditEquipmentModal = ({ isOpen, onClose, equipment, onSuccess }) => {
         temp_ref: formData.temp_ref ? parseFloat(formData.temp_ref) : null,
         vida_ref_anos: formData.vida_ref_anos ? parseFloat(formData.vida_ref_anos) : null,
         p: formData.p ? parseFloat(formData.p) : null,
+        ponto_quente_externo: formData.ponto_quente_externo ? parseFloat(formData.ponto_quente_externo) : null,
+        estrategia_envelhecimento: formData.estrategia_envelhecimento,
+        vida_util_isolamento_h: formData.vida_util_isolamento_h ? parseFloat(formData.vida_util_isolamento_h) : null
       };
 
-      const apiKeys = Object.keys(apiPayload);
-      let apiChanged = false;
-      apiKeys.forEach(k => {
-        const oldVal = originalData?.api_config?.[k];
-        if (String(apiPayload[k] || '') !== String(oldVal || '')) {
-          apiChanged = true;
-          changedFields.push({ field: `api_${k}`, old: oldVal, new: apiPayload[k] });
-        }
-      });
+      const { data: existingApi, error: apiFetchErr } = await supabase.from('equipment_api_config')
+        .select('id').eq('equipment_id', equipment.id).single();
 
-      if (apiChanged || !originalData?.api_config) {
-        if (originalData?.api_config?.id) {
-          await supabase.from('equipment_api_config').update(apiPayload).eq('equipment_id', equipment.id);
-        } else {
-          await supabase.from('equipment_api_config').insert({ equipment_id: equipment.id, ...apiPayload });
-        }
+      if (apiFetchErr && apiFetchErr.code !== 'PGRST116') throw apiFetchErr;
+
+      if (existingApi) {
+        const { error: apiUpErr } = await supabase.from('equipment_api_config').update(apiPayload).eq('equipment_id', equipment.id);
+        if (apiUpErr) throw apiUpErr;
+      } else {
+        const { error: apiInErr } = await supabase.from('equipment_api_config').insert({ equipment_id: equipment.id, ...apiPayload });
+        if (apiInErr) throw apiInErr;
       }
 
-      await logChanges(changedFields);
+      const updatedEquipmentFull = { ...updatePayload, api_config: apiPayload };
+      await saveEquipmentHealthHistory(equipment.id, updatedEquipmentFull, apiPayload);
+      
+      const healthCalc = calculateEquipmentHealth(updatedEquipmentFull);
+      await checkAndCreateAlert(equipment.id, healthCalc.status);
 
       toast({ title: 'Sucesso', description: 'Equipamento atualizado com sucesso.' });
       onSuccess();
+      onClose();
     } catch (error) {
+      console.error(error);
       toast({ title: 'Erro', description: 'Falha ao atualizar o equipamento.', variant: 'destructive' });
     } finally {
       setLoading(false);
     }
   };
 
-  const getStatusColor = (status) => {
-    switch (status) {
-      case 'Bom': return 'bg-green-500 text-white';
-      case 'Atenção': return 'bg-yellow-500 text-black';
-      case 'Crítico': return 'bg-red-500 text-white';
-      default: return 'bg-muted text-muted-foreground';
-    }
-  };
-
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
-      <DialogContent className="sm:max-w-[900px] h-[90vh] flex flex-col p-0 gap-0 overflow-hidden bg-muted/30">
+      <DialogContent className="sm:max-w-4xl h-[90vh] flex flex-col p-0 gap-0 overflow-hidden bg-muted/20">
         <DialogHeader className="p-6 border-b bg-background shadow-sm z-10 shrink-0 flex flex-row items-start justify-between">
           <div>
             <DialogTitle className="text-2xl font-bold flex items-center gap-3">
               {formData.name || 'Editar Equipamento'}
-              {!initialLoading && (
-                <Badge className={getStatusColor(formData.status)}>{formData.status || 'Status'}</Badge>
+              {!initialLoading && previewData && (
+                <Badge style={{ backgroundColor: previewData.color }} className="text-white">
+                  {previewData.status || 'Status'}
+                </Badge>
               )}
             </DialogTitle>
-            <p className="text-sm text-muted-foreground mt-1">Atualize as informações e configurações do ativo.</p>
+            <p className="text-sm text-muted-foreground mt-1">Edite as informações cadastrais e parâmetros operacionais do equipamento.</p>
           </div>
         </DialogHeader>
         
-        {/* Using a native div with ref to strictly control scrolling and prevent jumps */}
         <div ref={scrollContainerRef} className="flex-1 overflow-y-auto p-6 space-y-6">
           {initialLoading ? (
-            <div className="flex justify-center items-center h-full">
-              <Loader2 className="w-10 h-10 animate-spin text-primary" />
-            </div>
+            <div className="flex justify-center items-center h-full"><Loader2 className="w-10 h-10 animate-spin text-primary" /></div>
           ) : (
             <div className="space-y-6 pb-6">
-              
-              <Card>
-                <CardHeader className="bg-muted/50 pb-4">
-                  <CardTitle className="flex items-center gap-2 text-lg text-primary">
-                    <Info className="w-5 h-5" /> Informações Básicas
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="pt-6 grid grid-cols-1 md:grid-cols-2 gap-5">
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Nome <span className="text-destructive">*</span></Label>
-                    <Input className="bg-background" value={formData.name} onChange={e => handleChange('name', e.target.value)} />
+              <Card className="shadow-sm border-amber-200">
+                <CardHeader className="bg-amber-50/50 dark:bg-amber-900/10 pb-4 border-b flex flex-col sm:flex-row justify-between sm:items-center gap-4">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-lg text-amber-600 dark:text-amber-400"><Calculator className="w-5 h-5" /> Prévia de Saúde em Tempo Real</CardTitle>
+                    <CardDescription className="mt-1 text-amber-700/80 dark:text-amber-300/80">O cálculo é atualizado conforme você altera os dados abaixo.</CardDescription>
                   </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Tipo <span className="text-destructive">*</span></Label>
-                    <Select value={formData.equipment_type_id} onValueChange={v => handleChange('equipment_type_id', v)}>
-                      <SelectTrigger className="bg-background"><SelectValue placeholder="Selecione o tipo" /></SelectTrigger>
+                  <div className="w-full sm:w-64">
+                    <Select value={formData.estrategia_envelhecimento} onValueChange={v => handleChange('estrategia_envelhecimento', v)}>
+                      <SelectTrigger className="border-amber-300 focus:ring-amber-500"><SelectValue /></SelectTrigger>
                       <SelectContent>
-                        {types.map(t => <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>)}
+                        <SelectItem value="tempo">Tempo (Convencional)</SelectItem>
+                        <SelectItem value="faa">FAA (Térmico)</SelectItem>
+                        <SelectItem value="pior_caso">Pior Caso (Conservador)</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
+                </CardHeader>
+                <CardContent className="pt-6">
+                  {previewData ? (
+                    <div className="rounded-lg bg-card border p-4">
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                        <div className="space-y-1">
+                          <p className="text-xs text-muted-foreground">Saúde Final</p>
+                          <p className="text-2xl font-bold" style={{ color: previewData.color }}>{previewData.percentage.toFixed(1)}%</p>
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-xs text-muted-foreground">Anos Restantes</p>
+                          <p className="text-xl font-medium">{previewData.vidaRemanescenteAnos.toFixed(1)}</p>
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-xs text-muted-foreground">Estratégia</p>
+                          <p className="text-sm font-medium capitalize mt-1 px-2 py-1 bg-muted rounded-md inline-block">{previewData.estrategiaUsada}</p>
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-xs text-muted-foreground">Fator Aceleração</p>
+                          <p className={`text-xl font-medium ${previewData.fatorAceleracao > 1 ? 'text-red-500' : 'text-green-500'}`}>{previewData.fatorAceleracao.toFixed(2)}x</p>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="h-24 flex items-center justify-center text-muted-foreground text-sm border border-dashed rounded-lg">Calculando prévia...</div>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card className="shadow-sm">
+                <CardHeader className="bg-muted/40 pb-4 border-b">
+                  <CardTitle className="flex items-center gap-2 text-lg text-primary"><Info className="w-5 h-5" /> Informações Básicas</CardTitle>
+                </CardHeader>
+                <CardContent className="pt-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                  <div className="space-y-2"><Label>Nome <span className="text-red-500">*</span></Label><Input value={formData.name} onChange={e => handleChange('name', e.target.value)} /></div>
                   <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Status <span className="text-destructive">*</span></Label>
+                    <Label>Tipo <span className="text-red-500">*</span></Label>
+                    <Select value={formData.equipment_type_id} onValueChange={v => handleChange('equipment_type_id', v)}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>{types.map(t => <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>)}</SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label>Status Manual</Label>
                     <Select value={formData.status} onValueChange={v => handleChange('status', v)}>
-                      <SelectTrigger className="bg-background"><SelectValue placeholder="Selecione o status" /></SelectTrigger>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
                       <SelectContent>
                         <SelectItem value="Bom">Bom</SelectItem>
                         <SelectItem value="Atenção">Atenção</SelectItem>
                         <SelectItem value="Crítico">Crítico</SelectItem>
-                        <SelectItem value="Desconhecido">Desconhecido</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Nome do Local</Label>
-                    <Input className="bg-background" value={formData.location_name} onChange={e => handleChange('location_name', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Cidade</Label>
-                    <Input className="bg-background" value={formData.city} onChange={e => handleChange('city', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Estado</Label>
-                    <Input className="bg-background" value={formData.state} onChange={e => handleChange('state', e.target.value)} />
-                  </div>
+                  <div className="space-y-2"><Label>Local de Instalação</Label><Input value={formData.location_name} onChange={e => handleChange('location_name', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Cidade</Label><Input value={formData.city} onChange={e => handleChange('city', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Estado</Label><Input value={formData.state} onChange={e => handleChange('state', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Data de Instalação</Label><Input type="date" value={formData.installation_date} onChange={e => handleChange('installation_date', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Vida Útil Projetada (Anos)</Label><Input type="number" value={formData.equipment_lifespan} onChange={e => handleChange('equipment_lifespan', e.target.value)} /></div>
                 </CardContent>
               </Card>
 
-              <Card>
-                <CardHeader className="bg-muted/50 pb-4">
-                  <CardTitle className="flex items-center gap-2 text-lg text-primary">
-                    <Wrench className="w-5 h-5" /> Especificações Técnicas
-                  </CardTitle>
+              <Card className="shadow-sm border-blue-200">
+                <CardHeader className="bg-blue-50/50 dark:bg-blue-900/10 pb-4 border-b">
+                  <CardTitle className="flex items-center gap-2 text-lg text-blue-600 dark:text-blue-400"><Gauge className="w-5 h-5" /> Dados Operacionais</CardTitle>
                 </CardHeader>
-                <CardContent className="pt-6 grid grid-cols-1 md:grid-cols-2 gap-5">
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Fabricante</Label>
-                    <Input className="bg-background" value={formData.manufacturer} onChange={e => handleChange('manufacturer', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Modelo</Label>
-                    <Input className="bg-background" value={formData.model} onChange={e => handleChange('model', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Número de Série</Label>
-                    <Input className="bg-background" value={formData.serial_number} onChange={e => handleChange('serial_number', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">SAP ID</Label>
-                    <Input className="bg-background" value={formData.sapid} onChange={e => handleChange('sapid', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Fase</Label>
-                    <Select value={formData.phase} onValueChange={v => handleChange('phase', v)}>
-                      <SelectTrigger className="bg-background"><SelectValue placeholder="Selecione a fase" /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="Fase A">Fase A</SelectItem>
-                        <SelectItem value="Fase B">Fase B</SelectItem>
-                        <SelectItem value="Fase C">Fase C</SelectItem>
-                        <SelectItem value="Fase ABC">Fase ABC</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Nível de Tensão</Label>
-                    <Input className="bg-background" value={formData.voltage_level} onChange={e => handleChange('voltage_level', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Data de Instalação</Label>
-                    <Input className="bg-background" type="date" value={formData.installation_date} onChange={e => handleChange('installation_date', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Expectativa de Vida (Anos)</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.lifespan_years} onChange={e => handleChange('lifespan_years', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Vida Útil de Projeto (Anos)</Label>
-                    <Input className="bg-background" type="number" value={formData.equipment_lifespan} onChange={e => handleChange('equipment_lifespan', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Temperatura Nominal (°C)</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.temperature} onChange={e => handleChange('temperature', e.target.value)} />
-                  </div>
+                <CardContent className="pt-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+                  <div className="space-y-2"><Label>Horas de Operação</Label><Input type="number" step="any" value={formData.horas_operacao} onChange={e => handleChange('horas_operacao', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Temp. Hotspot (°C)</Label><Input type="number" step="any" value={formData.ponto_quente_externo} onChange={e => handleChange('ponto_quente_externo', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Temp. Ambiente (°C)</Label><Input type="number" step="any" value={formData.temperatura_ambiente} onChange={e => handleChange('temperatura_ambiente', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Vida Isolamento (H)</Label><Input type="number" step="any" value={formData.vida_util_isolamento_h} onChange={e => handleChange('vida_util_isolamento_h', e.target.value)} /></div>
                 </CardContent>
               </Card>
 
-              <Card>
-                <CardHeader className="bg-muted/50 pb-4">
-                  <CardTitle className="flex items-center gap-2 text-lg text-primary">
-                    <Settings className="w-5 h-5" /> Configurações de API (Algoritmos)
-                  </CardTitle>
+              <Card className="shadow-sm">
+                <CardHeader className="bg-muted/40 pb-4 border-b">
+                  <CardTitle className="flex items-center gap-2 text-lg text-primary"><Settings className="w-5 h-5" /> Configurações de API & Parâmetros Adicionais</CardTitle>
                 </CardHeader>
-                <CardContent className="pt-6 grid grid-cols-1 md:grid-cols-2 gap-5">
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Tangente Perdas</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.tangente_perdas} onChange={e => handleChange('tangente_perdas', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Corrente Primário (A)</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.corrente_primario} onChange={e => handleChange('corrente_primario', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Temp. Ambiente (°C)</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.temperatura_ambiente} onChange={e => handleChange('temperatura_ambiente', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Horas de Operação</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.horas_operacao} onChange={e => handleChange('horas_operacao', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Temp. Referência (°C)</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.temp_ref} onChange={e => handleChange('temp_ref', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Vida Referência (Anos)</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.vida_ref_anos} onChange={e => handleChange('vida_ref_anos', e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Parâmetro P</Label>
-                    <Input className="bg-background" type="number" step="any" value={formData.p} onChange={e => handleChange('p', e.target.value)} />
-                  </div>
+                <CardContent className="pt-6 grid grid-cols-1 md:grid-cols-3 gap-5">
+                  <div className="space-y-2"><Label>Tangente Perdas</Label><Input type="number" step="any" value={formData.tangente_perdas} onChange={e => handleChange('tangente_perdas', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Corrente Primário (A)</Label><Input type="number" step="any" value={formData.corrente_primario} onChange={e => handleChange('corrente_primario', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Temperatura Referência</Label><Input type="number" step="any" value={formData.temp_ref} onChange={e => handleChange('temp_ref', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Vida Referência (Anos)</Label><Input type="number" step="any" value={formData.vida_ref_anos} onChange={e => handleChange('vida_ref_anos', e.target.value)} /></div>
+                  <div className="space-y-2"><Label>Constante P</Label><Input type="number" step="any" value={formData.p} onChange={e => handleChange('p', e.target.value)} /></div>
                 </CardContent>
               </Card>
 
-              <Card>
-                <CardHeader className="bg-muted/50 pb-4">
-                  <CardTitle className="flex items-center gap-2 text-lg text-primary">
-                    <FileText className="w-5 h-5" /> Informações Adicionais
-                  </CardTitle>
+              <Card className="shadow-sm">
+                <CardHeader className="bg-muted/40 pb-4 border-b">
+                  <CardTitle className="flex items-center gap-2 text-lg text-primary"><Wrench className="w-5 h-5" /> Especificações Técnicas e Campos Customizados</CardTitle>
                 </CardHeader>
-                <CardContent className="pt-6 space-y-5">
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Descrição Detalhada</Label>
-                    <Textarea 
-                      className="bg-background min-h-[100px]" 
-                      placeholder="Descrição customizada do equipamento..." 
-                      value={formData.description} 
-                      onChange={e => handleChange('description', e.target.value)} 
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="font-semibold text-foreground/80">Observações Operacionais</Label>
-                    <Textarea 
-                      className="bg-background min-h-[100px]" 
-                      placeholder="Anotações, histórico de manutenções ou peculiaridades..." 
-                      value={formData.observations} 
-                      onChange={e => handleChange('observations', e.target.value)} 
-                    />
+                <CardContent className="pt-6 grid grid-cols-1 md:grid-cols-3 gap-5">
+                  {CUSTOM_FIELDS_KEYS.map(key => (
+                    <div key={key} className="space-y-2">
+                      <Label className="capitalize">{key.replace(/_/g, ' ')}</Label>
+                      {key === 'description' ? (
+                        <Textarea rows={2} value={formData[key] || ''} onChange={e => handleChange(key, e.target.value)} />
+                      ) : (
+                        <Input value={formData[key] || ''} onChange={e => handleChange(key, e.target.value)} />
+                      )}
+                    </div>
+                  ))}
+                  <div className="space-y-2 md:col-span-3">
+                    <Label>Observações Gerais</Label>
+                    <Textarea rows={3} value={formData.observations} onChange={e => handleChange('observations', e.target.value)} />
                   </div>
                 </CardContent>
               </Card>
@@ -448,14 +389,16 @@ const EditEquipmentModal = ({ isOpen, onClose, equipment, onSuccess }) => {
           )}
         </div>
 
-        <DialogFooter className="p-6 border-t bg-background shadow-md shrink-0 flex flex-row items-center justify-end gap-3">
-          <Button variant="outline" size="lg" onClick={onClose} disabled={loading || initialLoading}>
-            Cancelar
-          </Button>
-          <Button size="lg" onClick={handleSave} disabled={loading || initialLoading}>
-            {loading ? <Loader2 className="mr-2 h-5 w-5 animate-spin" /> : <CheckCircle className="mr-2 h-5 w-5" />}
-            Salvar Alterações
-          </Button>
+        <DialogFooter className="p-6 border-t bg-background shadow-md shrink-0 flex flex-row items-center justify-between gap-3">
+           <div className="text-xs text-muted-foreground hidden sm:flex items-center gap-1">
+             <Info className="w-3 h-3" /> As alterações afetam históricos e alertas.
+           </div>
+           <div className="flex gap-3">
+             <Button variant="outline" onClick={onClose} disabled={loading || initialLoading}>Cancelar</Button>
+             <Button onClick={handleSave} disabled={loading || initialLoading}>
+               {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle className="mr-2 h-4 w-4" />} Salvar Alterações
+             </Button>
+           </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

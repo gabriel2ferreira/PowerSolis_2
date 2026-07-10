@@ -1,5 +1,6 @@
+
 import React, { useState, useEffect, useCallback } from 'react';
-import { ArrowRight, Settings, MapPin, Search } from 'lucide-react';
+import { ArrowRight, Settings, MapPin } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -12,6 +13,9 @@ import AddEquipmentInfo from './AddEquipmentInfo';
 import { logHistory } from '@/lib/equipmentUtils';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { calculateAndSaveMetrics } from '@/lib/powerSolisService';
+import { saveEquipmentHealthHistory } from '@/services/equipmentHealthSync';
+import { checkAndCreateAlert } from '@/services/equipmentAlertService';
+import { calculateEquipmentHealth } from '@/utils/healthCalculation';
 
 const STATES = ['AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO', 'MA', 'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI', 'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO'];
 
@@ -23,7 +27,6 @@ const CreateEquipment = ({ onComplete }) => {
   const [createdId, setCreatedId] = useState(null);
   const [types, setTypes] = useState([]);
   const [isCalculating, setIsCalculating] = useState(false);
-  const [isGeocoding, setIsGeocoding] = useState(false);
   
   const [formData, setFormData] = useState({
     name: '',
@@ -48,9 +51,12 @@ const CreateEquipment = ({ onComplete }) => {
     temperatura_ambiente: '',
     horas_operacao: '',
     api_base_url: '',
-    temp_ref: '85',
+    temp_ref: '110',
     vida_ref_anos: '25',
-    p: '8'
+    p: '0',
+    vida_util_isolamento_h: '219150', // 25 * 365.25 * 24
+    ponto_quente_externo: '25',
+    estrategia_envelhecimento: 'pior_caso'
   });
 
   const fetchTypes = useCallback(async () => {
@@ -97,6 +103,7 @@ const CreateEquipment = ({ onComplete }) => {
     setIsCalculating(true);
 
     try {
+      // 1. Insert Equipment
       const equipmentData = {
         name: formData.name,
         equipment_type_id: formData.equipment_type_id,
@@ -118,6 +125,7 @@ const CreateEquipment = ({ onComplete }) => {
       const { data, error } = await supabase.from('equipments').insert(equipmentData).select().single();
       if (error) throw error;
 
+      // 2. Insert Custom Fields
       const customFieldsData = [];
       if (formData.manufacturer) customFieldsData.push({ equipment_id: data.id, field_name: 'manufacturer', field_type: 'text', observations: formData.manufacturer });
       if (formData.model) customFieldsData.push({ equipment_id: data.id, field_name: 'model', field_type: 'text', observations: formData.model });
@@ -127,24 +135,36 @@ const CreateEquipment = ({ onComplete }) => {
         await supabase.from('custom_fields').insert(customFieldsData);
       }
 
-      if (formData.tangente_perdas && formData.corrente_primario && formData.api_base_url) {
-        const apiConfig = {
-          equipment_id: data.id,
-          tangente_perdas: parseFloat(formData.tangente_perdas),
-          corrente_primario: parseFloat(formData.corrente_primario),
-          temperatura_ambiente: parseFloat(formData.temperatura_ambiente),
-          horas_operacao: parseFloat(formData.horas_operacao),
-          api_base_url: formData.api_base_url,
-          temp_ref: parseFloat(formData.temp_ref),
-          vida_ref_anos: parseFloat(formData.vida_ref_anos),
-          p: parseFloat(formData.p)
-        };
-        const { error: configError } = await supabase.from('equipment_api_config').insert(apiConfig);
-        if (!configError) {
-          await calculateAndSaveMetrics(data.id, apiConfig, supabase);
-        }
+      // 3. Insert Default Equipment API Config
+      const apiConfig = {
+        equipment_id: data.id,
+        horas_operacao: parseFloat(formData.horas_operacao) || 0,
+        ponto_quente_externo: parseFloat(formData.ponto_quente_externo) || 25,
+        temperatura_ambiente: parseFloat(formData.temperatura_ambiente) || 25,
+        vida_util_isolamento_h: parseFloat(formData.vida_util_isolamento_h) || (25 * 365.25 * 24),
+        estrategia_envelhecimento: formData.estrategia_envelhecimento || 'pior_caso',
+        corrente_primario: parseFloat(formData.corrente_primario) || 0,
+        tangente_perdas: parseFloat(formData.tangente_perdas) || 0,
+        temp_ref: parseFloat(formData.temp_ref) || 110,
+        vida_ref_anos: parseFloat(formData.vida_ref_anos) || 25,
+        p: parseFloat(formData.p) || 0,
+        api_base_url: formData.api_base_url || null
+      };
+
+      const { error: configError } = await supabase.from('equipment_api_config').insert(apiConfig);
+      if (configError) throw configError;
+
+      // Execute metrics if API URL provided
+      if (apiConfig.api_base_url && apiConfig.tangente_perdas && apiConfig.corrente_primario) {
+        await calculateAndSaveMetrics(data.id, apiConfig, supabase);
       }
 
+      // 4. Save Initial History & Alerts
+      const fullSyncData = { ...equipmentData, id: data.id, api_config: apiConfig };
+      const healthCalc = calculateEquipmentHealth(fullSyncData);
+      
+      await saveEquipmentHealthHistory(data.id, fullSyncData, apiConfig);
+      await checkAndCreateAlert(data.id, healthCalc.status);
       await logHistory(data.id, 'created', 'equipment', null, 'Initial creation', user.id);
       
       toast({ title: 'Sucesso!', description: `Equipamento criado com sucesso!` });
@@ -153,6 +173,7 @@ const CreateEquipment = ({ onComplete }) => {
 
     } catch (error) {
       toast({ title: t('error'), description: error.message, variant: "destructive" });
+      console.error(error);
     } finally {
       setIsCalculating(false);
     }

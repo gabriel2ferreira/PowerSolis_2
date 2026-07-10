@@ -1,3 +1,4 @@
+
 import React, { useState, useEffect } from 'react';
 import { Helmet } from 'react-helmet';
 import { format } from 'date-fns';
@@ -13,6 +14,7 @@ import DashboardLayout from '@/components/dashboard/DashboardLayout';
 import { supabase } from '@/lib/customSupabaseClient';
 import { useLifeExpectancySync } from '@/hooks/useLifeExpectancySync';
 import LifeExpectancyDegradationChart from '@/components/dashboard/LifeExpectancyDegradationChart';
+import { calculateEquipmentHealth } from '@/utils/healthCalculation';
 
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -25,24 +27,55 @@ const LifeExpectancy = () => {
   const [selectedId, setSelectedId] = useState('');
   const [loadingList, setLoadingList] = useState(true);
 
-  // 1. Fetch equipments list
+  // 1. Fetch equipments list with api config and calculate health
   useEffect(() => {
     const fetchEquipments = async () => {
       setLoadingList(true);
       try {
         const { data, error } = await supabase
           .from('equipments')
-          .select('id, name')
-          .order('name');
+          .select(`
+            *,
+            equipment_types(id, name),
+            equipment_api_config(
+              id,
+              horas_operacao,
+              ponto_quente_externo,
+              temperatura_ambiente,
+              vida_util_isolamento_h,
+              estrategia_envelhecimento,
+              tangente_perdas,
+              corrente_primario,
+              temp_ref,
+              vida_ref_anos,
+              p
+            )
+          `)
+          .order('created_at', { ascending: false });
         
-        if (error) throw error;
-        setEquipments(data || []);
+        if (error) {
+          console.error('Error fetching equipments:', error);
+          return;
+        }
+
+        const equipmentsWithHealth = data.map(eq => {
+          const eqWithApiConfig = {
+            ...eq,
+            api_config: Array.isArray(eq.equipment_api_config) ? eq.equipment_api_config[0] : eq.equipment_api_config
+          };
+          return {
+            ...eq,
+            health: calculateEquipmentHealth(eqWithApiConfig),
+          };
+        });
         
-        if (data && data.length > 0) {
-          setSelectedId(data[0].id);
+        setEquipments(equipmentsWithHealth);
+        
+        if (equipmentsWithHealth && equipmentsWithHealth.length > 0) {
+          setSelectedId(equipmentsWithHealth[0].id);
         }
       } catch (error) {
-        console.error("Error fetching equipment list:", error);
+        console.error("Error formatting equipments:", error);
       } finally {
         setLoadingList(false);
       }
@@ -53,11 +86,19 @@ const LifeExpectancy = () => {
   // 2. Use unified sync hook
   const { 
     loading: loadingData, 
-    error, 
+    error: syncError, 
     stats, 
     chartData, 
     raw 
   } = useLifeExpectancySync(selectedId);
+
+  const selectedEquipment = equipments.find(eq => eq.id === selectedId);
+  const currentHealth = selectedEquipment?.health || { 
+    percentage: 0, 
+    status: 'N/A', 
+    color: '#94a3b8', 
+    vidaRemanescenteAnos: 0 
+  };
 
   return (
     <DashboardLayout>
@@ -103,9 +144,9 @@ const LifeExpectancy = () => {
             <Skeleton className="h-[120px] w-full bg-slate-800" />
             <Skeleton className="h-[400px] w-full bg-slate-800" />
           </div>
-        ) : error ? (
+        ) : syncError ? (
           <div className="text-center p-12 bg-red-900/20 rounded-lg border border-red-800 text-red-400">
-            Erro ao carregar dados: {error}
+            Erro ao carregar dados: {syncError}
           </div>
         ) : (
           <div className="space-y-6">
@@ -122,11 +163,14 @@ const LifeExpectancy = () => {
                   <div className="flex flex-col items-center md:items-start text-center md:text-left">
                     <p className="text-slate-400 text-sm font-medium mb-2 uppercase tracking-wider">Saúde do Equipamento</p>
                     <div className="flex items-baseline gap-4 mb-2">
-                      <h2 className={`text-6xl font-bold tracking-tighter ${stats.healthStatus.color}`}>
-                        {stats.health.toFixed(1)}%
+                      <h2 className="text-6xl font-bold tracking-tighter" style={{ color: currentHealth.color }}>
+                        {currentHealth.percentage.toFixed(1)}%
                       </h2>
-                      <Badge className={`${stats.healthStatus.bg} text-sm px-3 py-1 uppercase tracking-wider font-bold`}>
-                        {stats.healthStatus.label}
+                      <Badge 
+                        className="text-sm px-3 py-1 uppercase tracking-wider font-bold text-white border-none"
+                        style={{ backgroundColor: currentHealth.color }}
+                      >
+                        {currentHealth.status}
                       </Badge>
                     </div>
                   </div>
@@ -175,12 +219,22 @@ const LifeExpectancy = () => {
             {/* Status Cards Row */}
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
               
-              <Card className={`bg-slate-900 border-t-4 border-l-0 border-r-0 border-b-0 border-slate-800 shadow-sm ${stats.healthStatus.border}`}>
+              <Card 
+                className="bg-slate-900 border-t-4 border-l-0 border-r-0 border-b-0 border-slate-800 shadow-sm"
+                style={{ borderTopColor: currentHealth.color }}
+              >
                 <CardContent className="p-5 flex flex-col justify-between h-full">
                   <p className="text-xs text-slate-400 font-medium uppercase tracking-wider mb-2">Saúde Atual</p>
                   <div className="flex items-center gap-3">
-                    <span className={`text-2xl font-bold ${stats.healthStatus.color}`}>{stats.health.toFixed(1)}%</span>
-                    <Badge className={`${stats.healthStatus.bg} text-[10px]`}>{stats.healthStatus.label}</Badge>
+                    <span className="text-2xl font-bold" style={{ color: currentHealth.color }}>
+                      {currentHealth.percentage.toFixed(1)}%
+                    </span>
+                    <Badge 
+                      className="text-[10px] text-white border-none"
+                      style={{ backgroundColor: currentHealth.color }}
+                    >
+                      {currentHealth.status}
+                    </Badge>
                   </div>
                 </CardContent>
               </Card>
@@ -226,7 +280,7 @@ const LifeExpectancy = () => {
                   <div className="flex flex-col">
                     <span className="text-xl font-bold text-white">{stats.expectedEndOfLifeStr}</span>
                     <span className="text-xs text-slate-500 mt-1">
-                      {stats.daysRemaining} dias restantes
+                      {currentHealth.vidaRemanescenteAnos.toFixed(1)} anos restantes
                     </span>
                   </div>
                 </CardContent>

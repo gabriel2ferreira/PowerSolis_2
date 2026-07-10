@@ -53,8 +53,10 @@ const SearchEquipment = ({ onViewDetails }) => {
     setLoading(true);
     try {
       const data = await getAllEquipmentsBasic(true);
-
-      let filteredData = data;
+      let filteredData = data.map(item => ({
+        ...item,
+        healthData: calculateEquipmentHealth(item)
+      }));
 
       if (query) {
         const q = query.toLowerCase();
@@ -72,8 +74,7 @@ const SearchEquipment = ({ onViewDetails }) => {
 
       if (statusFilter !== 'all') {
         filteredData = filteredData.filter(item => {
-          // Using unified single source of truth calculation
-          const { status } = calculateEquipmentHealth(item);
+          const status = item.healthData.status;
           if (statusFilter === 'Bom') return status === 'Bom';
           if (statusFilter === 'Atenção') return status === 'Atenção';
           if (statusFilter === 'Crítico') return status === 'Crítico';
@@ -117,8 +118,7 @@ const SearchEquipment = ({ onViewDetails }) => {
   };
 
   const renderHealthCell = (item) => {
-    // Using unified single source of truth calculation
-    const { percentage, status, color } = calculateEquipmentHealth(item);
+    const { percentage, status, color } = item.healthData;
     
     return (
       <TableCell>
